@@ -1,0 +1,592 @@
+{
+ "cells": [
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": [
+    "# Roman Urdu Sentiment Analysis — Complete ML Pipeline\n",
+    "\n",
+    "**Purpose:** 3-class (Positive / Negative / Neutral) Roman Urdu sentiment classification using TF-IDF (word, char, combined) + 5 traditional ML classifiers.\n",
+    "\n",
+    "**Dataset:** Kaggle — *Roman Urdu Sentiment Dataset 2026 | NLP & TC*\n",
+    "https://www.kaggle.com/datasets/mmumairkhattak/roman-urdu-sentiment-dataset-2026-nlp-and-tc\n",
+    "\n",
+    "**Instructions:** Attach the dataset via **Add Input**, then run cells top-to-bottom."
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "import os, re, glob, json, warnings, unicodedata, shutil\n",
+    "from pathlib import Path\n",
+    "import numpy as np\n",
+    "import pandas as pd\n",
+    "import matplotlib.pyplot as plt\n",
+    "import seaborn as sns\n",
+    "\n",
+    "from sklearn.model_selection import train_test_split, StratifiedKFold, cross_validate\n",
+    "from sklearn.pipeline import Pipeline, FeatureUnion\n",
+    "from sklearn.feature_extraction.text import TfidfVectorizer\n",
+    "from sklearn.metrics import (\n",
+    "    accuracy_score, precision_recall_fscore_support,\n",
+    "    classification_report, confusion_matrix\n",
+    ")\n",
+    "from sklearn.naive_bayes import MultinomialNB\n",
+    "from sklearn.linear_model import LogisticRegression\n",
+    "from sklearn.svm import LinearSVC\n",
+    "from sklearn.tree import DecisionTreeClassifier\n",
+    "from sklearn.ensemble import RandomForestClassifier\n",
+    "\n",
+    "warnings.filterwarnings(\"ignore\")\n",
+    "RANDOM_STATE = 42\n",
+    "np.random.seed(RANDOM_STATE)\n",
+    "\n",
+    "OUTPUT_DIR = Path(\"/kaggle/working/roman_urdu_outputs\")\n",
+    "OUTPUT_DIR.mkdir(parents=True, exist_ok=True)\n",
+    "\n",
+    "print(\"Libraries imported. Output folder:\", OUTPUT_DIR)"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": [
+    "## Step 1 — Locate CSV file"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "csv_files = glob.glob(\"/kaggle/input/**/*.csv\", recursive=True)\n",
+    "print(\"CSV files found:\")\n",
+    "for i, f in enumerate(csv_files):\n",
+    "    print(i, \"->\", f)\n",
+    "\n",
+    "if not csv_files:\n",
+    "    raise FileNotFoundError(\"No CSV found. Kaggle mein 'Add Input' se dataset attach karo.\")"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": [
+    "## Step 2 — Load CSV (handles header-less files + BOM + extra columns)\n",
+    "\n",
+    "Yeh cell 3 tarah ki problems handle karta hai:\n",
+    "- Header row missing (pandas pehli data row ko column name bana deta hai)\n",
+    "- BOM (`\\ufeff`) characters column names mein\n",
+    "- Extra `Unnamed` columns\n",
+    "- Trailing spaces in column names\n",
+    "\n",
+    "**Agar multiple CSVs hain**, `CSV_INDEX` ko sahi file ke index par set karo."
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "CSV_INDEX = 0\n",
+    "DATA_PATH = csv_files[CSV_INDEX]\n",
+    "\n",
+    "with open(DATA_PATH, \"r\", encoding=\"utf-8-sig\") as f:\n",
+    "    first_line = f.readline().strip()\n",
+    "print(\"First line preview:\", first_line[:200])\n",
+    "\n",
+    "df_raw = pd.read_csv(DATA_PATH, encoding=\"utf-8-sig\", header=None)\n",
+    "\n",
+    "df_raw.columns = (\n",
+    "    df_raw.iloc[0]\n",
+    "    .astype(str)\n",
+    "    .str.replace(\"\\ufeff\", \"\", regex=False)\n",
+    "    .str.strip()\n",
+    ")\n",
+    "df_raw = df_raw.iloc[1:].reset_index(drop=True)\n",
+    "\n",
+    "if df_raw.shape[1] >= 2:\n",
+    "    df_raw = df_raw.iloc[:, :2]\n",
+    "    df_raw.columns = [\"Tweet\", \"Class\"]\n",
+    "\n",
+    "df_raw = df_raw.dropna(subset=[\"Tweet\", \"Class\"]).reset_index(drop=True)\n",
+    "df_raw[\"Tweet\"] = df_raw[\"Tweet\"].astype(str).str.strip()\n",
+    "df_raw[\"Class\"] = df_raw[\"Class\"].astype(str).str.strip()\n",
+    "df_raw = df_raw[(df_raw[\"Tweet\"] != \"\") & (df_raw[\"Class\"] != \"\")].reset_index(drop=True)\n",
+    "\n",
+    "print(\"\\nFile:\", DATA_PATH)\n",
+    "print(\"Columns:\", df_raw.columns.tolist())\n",
+    "print(\"Shape:\", df_raw.shape)\n",
+    "display(df_raw.head())\n",
+    "print(\"\\nLabel counts:\")\n",
+    "display(df_raw[\"Class\"].value_counts())"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": [
+    "## Step 3 — Set column names manually (safety override)"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "TEXT_COL = \"Tweet\"\n",
+    "LABEL_COL = \"Class\"\n",
+    "\n",
+    "if TEXT_COL not in df_raw.columns or LABEL_COL not in df_raw.columns:\n",
+    "    raise ValueError(f\"Columns not found! Available: {df_raw.columns.tolist()}\")\n",
+    "\n",
+    "print(f\"Using TEXT_COL='{TEXT_COL}', LABEL_COL='{LABEL_COL}'\")"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": [
+    "## Step 4 — Normalize labels (P/N/O → Positive/Negative/Neutral)"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "data = df_raw[[TEXT_COL, LABEL_COL]].copy()\n",
+    "data.columns = [\"text\", \"label\"]\n",
+    "data[\"text\"] = data[\"text\"].astype(\"string\")\n",
+    "data[\"label\"] = data[\"label\"].astype(\"string\").str.strip()\n",
+    "\n",
+    "def normalize_label(x):\n",
+    "    s = str(x).strip().lower()\n",
+    "    mapping = {\n",
+    "        \"p\": \"Positive\", \"pos\": \"Positive\", \"positive\": \"Positive\",\n",
+    "        \"n\": \"Negative\", \"neg\": \"Negative\", \"negative\": \"Negative\",\n",
+    "        \"o\": \"Neutral\",  \"neu\": \"Neutral\", \"neutral\": \"Neutral\",\n",
+    "        \"normal\": \"Neutral\", \"objective\": \"Neutral\",\n",
+    "    }\n",
+    "    return mapping.get(s, str(x).strip())\n",
+    "\n",
+    "data[\"label\"] = data[\"label\"].map(normalize_label)\n",
+    "data = data.dropna(subset=[\"text\", \"label\"]).copy()\n",
+    "data[\"text\"] = data[\"text\"].str.strip()\n",
+    "data = data[data[\"text\"].str.len() > 0].reset_index(drop=True)\n",
+    "\n",
+    "print(\"Rows:\", len(data))\n",
+    "print(\"Label distribution:\")\n",
+    "display(data[\"label\"].value_counts().rename_axis(\"Sentiment\").reset_index(name=\"Count\"))"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": [
+    "## Step 5 — Figure 1: Class Distribution"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "class_counts = data[\"label\"].value_counts().sort_index()\n",
+    "\n",
+    "plt.figure(figsize=(8, 5))\n",
+    "ax = sns.barplot(x=class_counts.index, y=class_counts.values, palette=\"viridis\")\n",
+    "ax.set_title(\"Sentiment Class Distribution (Roman Urdu Dataset)\", fontsize=14)\n",
+    "ax.set_xlabel(\"Sentiment\", fontsize=12)\n",
+    "ax.set_ylabel(\"Number of Records\", fontsize=12)\n",
+    "for i, v in enumerate(class_counts.values):\n",
+    "    ax.text(i, v + max(class_counts.values)*0.01, str(v), ha=\"center\", fontweight=\"bold\")\n",
+    "plt.tight_layout()\n",
+    "plt.savefig(OUTPUT_DIR / \"fig1_class_distribution.png\", dpi=300, bbox_inches=\"tight\")\n",
+    "plt.show()\n",
+    "\n",
+    "class_counts.to_csv(OUTPUT_DIR / \"table_class_distribution.csv\")\n",
+    "print(\"Saved: fig1_class_distribution.png + table_class_distribution.csv\")"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": [
+    "## Step 6 — Figure 2: Character Length Distribution"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "data[\"char_length\"] = data[\"text\"].str.len()\n",
+    "data[\"word_count\"] = data[\"text\"].apply(lambda x: len(str(x).split()))\n",
+    "\n",
+    "display(data.groupby(\"label\")[[\"char_length\", \"word_count\"]].agg([\"mean\", \"median\", \"std\"]).round(2))\n",
+    "\n",
+    "plt.figure(figsize=(9, 5))\n",
+    "sns.histplot(data=data, x=\"char_length\", hue=\"label\", bins=40, element=\"step\", stat=\"density\", common_norm=False)\n",
+    "plt.title(\"Character Length Distribution by Sentiment\", fontsize=13)\n",
+    "plt.xlabel(\"Characters per comment\")\n",
+    "plt.ylabel(\"Density\")\n",
+    "plt.tight_layout()\n",
+    "plt.savefig(OUTPUT_DIR / \"fig2_char_length.png\", dpi=300, bbox_inches=\"tight\")\n",
+    "plt.show()"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": [
+    "## Step 7 — Text preprocessing"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "URL_RE = re.compile(r\"https?://\\S+|www\\.\\S+\", flags=re.IGNORECASE)\n",
+    "\n",
+    "def clean_roman_urdu(text):\n",
+    "    text = str(text)\n",
+    "    text = unicodedata.normalize(\"NFKC\", text)\n",
+    "    text = text.lower()\n",
+    "    text = URL_RE.sub(\" \", text)\n",
+    "    text = re.sub(r\"@\\w+\", \" \", text)\n",
+    "    text = re.sub(r\"#(\\w+)\", r\"\\1\", text)\n",
+    "    text = re.sub(r\"\\s+\", \" \", text).strip()\n",
+    "    return text\n",
+    "\n",
+    "data[\"clean_text\"] = data[\"text\"].apply(clean_roman_urdu)\n",
+    "data = data[data[\"clean_text\"].str.len() > 0].reset_index(drop=True)\n",
+    "\n",
+    "print(\"Rows available for modeling:\", len(data))\n",
+    "display(data[[\"text\", \"clean_text\", \"label\"]].head(5))"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": [
+    "## Step 8 — Train-Test Split (80:20 Stratified)"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "X = data[\"clean_text\"].astype(str)\n",
+    "y = data[\"label\"].astype(str)\n",
+    "\n",
+    "X_train, X_test, y_train, y_test = train_test_split(\n",
+    "    X, y, test_size=0.20, random_state=RANDOM_STATE, stratify=y\n",
+    ")\n",
+    "\n",
+    "print(\"Training:\", len(X_train), \"| Testing:\", len(X_test))\n",
+    "print(\"\\nTrain proportions:\")\n",
+    "display(y_train.value_counts(normalize=True).round(3).rename(\"proportion\").to_frame())"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": [
+    "## Step 9 — Define feature extractors and models"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "def make_features(feature_type):\n",
+    "    if feature_type == \"word\":\n",
+    "        return TfidfVectorizer(analyzer=\"word\", ngram_range=(1, 2), min_df=2, max_features=100000, sublinear_tf=True)\n",
+    "    if feature_type == \"char\":\n",
+    "        return TfidfVectorizer(analyzer=\"char_wb\", ngram_range=(2, 5), min_df=2, max_features=150000, sublinear_tf=True)\n",
+    "    if feature_type == \"word_char\":\n",
+    "        return FeatureUnion([\n",
+    "            (\"word\", TfidfVectorizer(analyzer=\"word\", ngram_range=(1, 2), min_df=2, max_features=100000, sublinear_tf=True)),\n",
+    "            (\"char\", TfidfVectorizer(analyzer=\"char_wb\", ngram_range=(2, 5), min_df=2, max_features=150000, sublinear_tf=True))\n",
+    "        ])\n",
+    "    raise ValueError(\"Unknown feature type\")\n",
+    "\n",
+    "models = {\n",
+    "    \"MultinomialNB\": MultinomialNB(),\n",
+    "    \"LogisticRegression\": LogisticRegression(max_iter=2000, class_weight=\"balanced\", random_state=RANDOM_STATE),\n",
+    "    \"LinearSVM\": LinearSVC(class_weight=\"balanced\", random_state=RANDOM_STATE),\n",
+    "    \"DecisionTree\": DecisionTreeClassifier(class_weight=\"balanced\", random_state=RANDOM_STATE, min_samples_leaf=2),\n",
+    "    \"RandomForest\": RandomForestClassifier(n_estimators=300, class_weight=\"balanced_subsample\", random_state=RANDOM_STATE, n_jobs=-1, min_samples_leaf=2)\n",
+    "}\n",
+    "print(\"Models:\", list(models.keys()))"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": [
+    "## Step 10 — Train and evaluate all model-feature combinations (Table 1)"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "results = []\n",
+    "fitted_models = {}\n",
+    "predictions = {}\n",
+    "\n",
+    "for feature_type in [\"word\", \"char\", \"word_char\"]:\n",
+    "    for model_name, estimator in models.items():\n",
+    "        print(f\"Training {model_name} + {feature_type} ...\")\n",
+    "        pipe = Pipeline([(\"tfidf\", make_features(feature_type)), (\"clf\", estimator)])\n",
+    "        pipe.fit(X_train, y_train)\n",
+    "        pred = pipe.predict(X_test)\n",
+    "        p, r, f1, _ = precision_recall_fscore_support(y_test, pred, average=\"macro\", zero_division=0)\n",
+    "        acc = accuracy_score(y_test, pred)\n",
+    "        results.append({\n",
+    "            \"Feature\": feature_type, \"Model\": model_name,\n",
+    "            \"Accuracy\": acc, \"Macro_Precision\": p, \"Macro_Recall\": r, \"Macro_F1\": f1\n",
+    "        })\n",
+    "        fitted_models[(feature_type, model_name)] = pipe\n",
+    "        predictions[(feature_type, model_name)] = pred\n",
+    "\n",
+    "results_df = pd.DataFrame(results).sort_values([\"Macro_F1\", \"Accuracy\"], ascending=False).reset_index(drop=True)\n",
+    "display(results_df.round(4))\n",
+    "results_df.to_csv(OUTPUT_DIR / \"table1_model_comparison.csv\", index=False)\n",
+    "print(\"Saved: table1_model_comparison.csv\")"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": [
+    "## Step 11 — Figure 3: Model Comparison Graph"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "plot_df = results_df.copy()\n",
+    "plot_df[\"Experiment\"] = plot_df[\"Model\"] + \" (\" + plot_df[\"Feature\"] + \")\"\n",
+    "\n",
+    "plt.figure(figsize=(13, 7))\n",
+    "plot_long = plot_df.melt(id_vars=\"Experiment\", value_vars=[\"Accuracy\", \"Macro_F1\"], var_name=\"Metric\", value_name=\"Score\")\n",
+    "sns.barplot(data=plot_long, x=\"Score\", y=\"Experiment\", hue=\"Metric\", palette=\"Set2\")\n",
+    "plt.xlim(0, 1)\n",
+    "plt.title(\"Model Performance Comparison (Roman Urdu Sentiment)\", fontsize=14)\n",
+    "plt.xlabel(\"Score\", fontsize=12)\n",
+    "plt.ylabel(\"Model + Feature\", fontsize=12)\n",
+    "plt.legend(title=\"Metric\", loc=\"lower right\")\n",
+    "plt.tight_layout()\n",
+    "plt.savefig(OUTPUT_DIR / \"fig3_model_comparison.png\", dpi=300, bbox_inches=\"tight\")\n",
+    "plt.show()"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": [
+    "## Step 12 — Figure 4: Best Model Confusion Matrix + Classification Report"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "best_row = results_df.iloc[0]\n",
+    "best_key = (best_row[\"Feature\"], best_row[\"Model\"])\n",
+    "best_model = fitted_models[best_key]\n",
+    "best_pred = predictions[best_key]\n",
+    "\n",
+    "print(f\"Best Configuration: {best_key[1]} + {best_key[0]} TF-IDF\")\n",
+    "print(f\"Test Accuracy: {best_row['Accuracy']:.4f} | Macro-F1: {best_row['Macro_F1']:.4f}\")\n",
+    "print(\"\\nClassification Report:\")\n",
+    "print(classification_report(y_test, best_pred, zero_division=0))\n",
+    "\n",
+    "labels = sorted(y.unique())\n",
+    "cm = confusion_matrix(y_test, best_pred, labels=labels)\n",
+    "cm_df = pd.DataFrame(cm, index=labels, columns=labels)\n",
+    "display(cm_df)\n",
+    "\n",
+    "plt.figure(figsize=(7, 6))\n",
+    "sns.heatmap(cm_df, annot=True, fmt=\"d\", cmap=\"Blues\", cbar=False)\n",
+    "plt.title(f\"Confusion Matrix: {best_key[1]} + {best_key[0]}\", fontsize=13)\n",
+    "plt.xlabel(\"Predicted Label\")\n",
+    "plt.ylabel(\"True Label\")\n",
+    "plt.tight_layout()\n",
+    "plt.savefig(OUTPUT_DIR / \"fig4_confusion_matrix.png\", dpi=300, bbox_inches=\"tight\")\n",
+    "plt.show()\n",
+    "\n",
+    "cm_df.to_csv(OUTPUT_DIR / \"table2_confusion_matrix.csv\")"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": [
+    "## Step 13 — 5-Fold Cross-Validation (Table 3)"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=RANDOM_STATE)\n",
+    "scoring = {\"accuracy\": \"accuracy\", \"f1_macro\": \"f1_macro\"}\n",
+    "\n",
+    "cv_rows = []\n",
+    "for feature_type in [\"word\", \"char\", \"word_char\"]:\n",
+    "    for model_name, estimator in models.items():\n",
+    "        pipe = Pipeline([(\"tfidf\", make_features(feature_type)), (\"clf\", estimator)])\n",
+    "        scores = cross_validate(pipe, X_train, y_train, cv=cv, scoring=scoring, n_jobs=-1)\n",
+    "        cv_rows.append({\n",
+    "            \"Feature\": feature_type, \"Model\": model_name,\n",
+    "            \"CV_Accuracy_Mean\": scores[\"test_accuracy\"].mean(),\n",
+    "            \"CV_Accuracy_STD\": scores[\"test_accuracy\"].std(),\n",
+    "            \"CV_MacroF1_Mean\": scores[\"test_f1_macro\"].mean(),\n",
+    "            \"CV_MacroF1_STD\": scores[\"test_f1_macro\"].std()\n",
+    "        })\n",
+    "\n",
+    "cv_df = pd.DataFrame(cv_rows).sort_values(\"CV_MacroF1_Mean\", ascending=False)\n",
+    "display(cv_df.round(4))\n",
+    "cv_df.to_csv(OUTPUT_DIR / \"table3_cross_validation.csv\", index=False)"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": [
+    "## Step 14 — Figure 5: Feature Ablation"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "feature_summary = (\n",
+    "    results_df.sort_values(\"Macro_F1\", ascending=False)\n",
+    "    .groupby(\"Feature\", as_index=False).first()\n",
+    "    [[\"Feature\", \"Model\", \"Accuracy\", \"Macro_F1\"]]\n",
+    "    .sort_values(\"Macro_F1\", ascending=False)\n",
+    ")\n",
+    "display(feature_summary.round(4))\n",
+    "\n",
+    "plt.figure(figsize=(8, 5))\n",
+    "sns.barplot(data=feature_summary, x=\"Feature\", y=\"Macro_F1\", palette=\"coolwarm\")\n",
+    "plt.ylim(0, 1)\n",
+    "plt.title(\"Best Macro-F1 by TF-IDF Feature Family\", fontsize=13)\n",
+    "plt.xlabel(\"Feature Type\")\n",
+    "plt.ylabel(\"Macro-F1\")\n",
+    "for i, v in enumerate(feature_summary[\"Macro_F1\"]):\n",
+    "    plt.text(i, v + 0.02, f\"{v:.3f}\", ha=\"center\", fontweight=\"bold\")\n",
+    "plt.tight_layout()\n",
+    "plt.savefig(OUTPUT_DIR / \"fig5_feature_ablation.png\", dpi=300, bbox_inches=\"tight\")\n",
+    "plt.show()\n",
+    "\n",
+    "feature_summary.to_csv(OUTPUT_DIR / \"table4_feature_ablation.csv\", index=False)"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": [
+    "## Step 15 — Experiment Summary + Zip Outputs"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "summary = {\n",
+    "    \"dataset_file\": os.path.basename(DATA_PATH),\n",
+    "    \"usable_rows\": int(len(data)),\n",
+    "    \"labels\": {str(k): int(v) for k, v in data[\"label\"].value_counts().items()},\n",
+    "    \"train_rows\": int(len(X_train)),\n",
+    "    \"test_rows\": int(len(X_test)),\n",
+    "    \"best_feature\": str(best_row[\"Feature\"]),\n",
+    "    \"best_model\": str(best_row[\"Model\"]),\n",
+    "    \"best_test_accuracy\": float(best_row[\"Accuracy\"]),\n",
+    "    \"best_test_macro_f1\": float(best_row[\"Macro_F1\"]),\n",
+    "    \"random_state\": RANDOM_STATE\n",
+    "}\n",
+    "with open(OUTPUT_DIR / \"experiment_summary.json\", \"w\", encoding=\"utf-8\") as f:\n",
+    "    json.dump(summary, f, ensure_ascii=False, indent=2)\n",
+    "\n",
+    "display(pd.DataFrame([summary]).T.rename(columns={0: \"Value\"}))\n",
+    "print(\"All outputs saved in:\", OUTPUT_DIR)\n",
+    "\n",
+    "zip_path = shutil.make_archive(\"/kaggle/working/roman_urdu_research_outputs\", \"zip\", root_dir=OUTPUT_DIR)\n",
+    "print(\"ZIP created:\", zip_path)\n",
+    "for p in sorted(OUTPUT_DIR.iterdir()):\n",
+    "    print(\" -\", p.name)"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": [
+    "## Step 16 — Paper ke liye kya use karna hai (Checklist)\n",
+    "\n",
+    "| File | Paper mein kahan |\n",
+    "|------|-----------------|\n",
+    "| `fig1_class_distribution.png` | Dataset section — class balance |\n",
+    "| `fig2_char_length.png` | EDA section — text length |\n",
+    "| `fig3_model_comparison.png` | Results — models comparison |\n",
+    "| `fig4_confusion_matrix.png` | Results — best model CM |\n",
+    "| `fig5_feature_ablation.png` | Discussion — word vs char TF-IDF |\n",
+    "| `table1_model_comparison.csv` | **Main results table** |\n",
+    "| `table3_cross_validation.csv` | Reliability table |\n",
+    "| `table4_feature_ablation.csv` | Ablation table |\n",
+    "\n",
+    "### Research gap addressed\n",
+    "- **Qureshi et al. (2022):** sirf 2-class tha → hum 3-class (P/N/O) kar rahe hain.\n",
+    "- **Khan et al. (2022):** bada dataset chahiye tha → 30K samples.\n",
+    "- **Spelling variation:** char n-gram TF-IDF ablation se dikhaya.\n",
+    "- **Cross-validation:** 5-fold stratified (Qureshi ne 10-fold kiya tha, hum 5-fold robust tareeqe se)."
+   ]
+  }
+ ],
+ "metadata": {
+  "kernelspec": {
+   "display_name": "Python 3",
+   "language": "python",
+   "name": "python3"
+  },
+  "language_info": {
+   "name": "python",
+   "version": "3"
+  }
+ },
+ "nbformat": 4,
+ "nbformat_minor": 5
+}
